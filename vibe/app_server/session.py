@@ -332,6 +332,11 @@ class AppServerSession:  # noqa: PLR0904
     def active_turn_id(self) -> str | None:
         return self._active_public_turn_id()
 
+    @property
+    def prompt_turn_id(self) -> str | None:
+        """The turn this client is streaming, excluding unsolicited turns."""
+        return self._consumed_turn_id
+
     def exit_summary(self) -> SessionExitSummary:
         session_log = self.resources.runtime.session_log
         session_id = (
@@ -796,10 +801,17 @@ class AppServerSession:  # noqa: PLR0904
         client_message_id: str | None = None,
         mention_stats: MentionStats | None = None,
         require_active_turn: bool = False,
+        expected_turn_id: str | None = None,
     ) -> list[HistoryEntryAdded]:
         client = await self._ensure_attached()
         blocks = _content_blocks(content, images, resources)
-        active_turn_id = self._active_public_turn_id()
+        # A caller that prepared input for a particular turn must never
+        # redirect it to another turn or inject idle context if that turn ended.
+        active_turn_id = (
+            expected_turn_id
+            if expected_turn_id is not None
+            else self._active_public_turn_id()
+        )
         if active_turn_id is not None:
             validate_wire(
                 TurnSteerResponse,
@@ -863,7 +875,7 @@ class AppServerSession:  # noqa: PLR0904
                 ),
             )
         except AppServerResponseError as exc:
-            if self._interrupt_already_settled(exc):
+            if self.turn_already_settled(exc):
                 return
             raise
 
@@ -878,7 +890,7 @@ class AppServerSession:  # noqa: PLR0904
         )
 
     @staticmethod
-    def _interrupt_already_settled(exc: AppServerResponseError) -> bool:
+    def turn_already_settled(exc: AppServerResponseError) -> bool:
         error = exc.error
         if error.code is ProtocolErrorCode.STALE_TURN:
             return True

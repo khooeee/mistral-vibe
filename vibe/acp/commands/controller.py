@@ -118,6 +118,13 @@ class AcpCommandController:
             for skill in session.app_server.resources.runtime.skills
         )
 
+    def is_command(self, session: AcpSession, text: str) -> bool:
+        token = next(iter(text.split(None, 1)), "")
+        return token.startswith("/") and (
+            session.commands.get(token[1:].lower()) is not None
+            or self._is_skill(session, token[1:])
+        )
+
     async def execute(
         self, session: AcpSession, text: str, message_id: str, *, echo: bool = True
     ) -> PromptResponse | RetryTurn | None:

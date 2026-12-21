@@ -63,6 +63,7 @@ from acp.schema import (
     McpCapabilities,
     McpServerStdio,
     PromptCapabilities,
+    PromptRequest,
     ResumeSessionResponse,
     SessionCapabilities,
     SessionCloseCapabilities,
@@ -832,6 +833,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         ):
             auth_methods = []
         return InitializeResponse(
+            field_meta={"steering": {"supported": True}},
             agent_capabilities=AgentCapabilities(
                 auth=AgentAuthCapabilities(logout=LogoutCapabilities()),
                 load_session=True,
@@ -1189,13 +1191,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         finally:
             session.unsolicited_events_ended()
 
-    async def _forward_event(
-        self,
-        session: AcpSession,
-        event: AppServerEvent,
-        *,
-        omit_user_message_id: str | None = None,
-    ) -> None:
+    async def _forward_event(self, session: AcpSession, event: AppServerEvent) -> None:
         if isinstance(event, CallbackRequested):
             try:
                 await self._answer_callback(session, event.callback)
@@ -1230,7 +1226,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         if isinstance(event, SessionUpdated) and _session_agent_changed(event):
             await self._send_config_options(session)
         for update in session_updates_for_event(
-            event, omit_user_message_id=omit_user_message_id
+            event, omit_user_message_ids=session.omitted_message_ids
         ):
             await self.client.session_update(session_id=session.id, update=update)
             session.last_update_at = time.monotonic()
@@ -1321,7 +1317,12 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             return PromptResponse(stop_reason="cancelled")
 
     async def _prompt(
-        self, session: AcpSession, prompt: list[ContentBlock], kwargs: dict[str, Any]
+        self,
+        session: AcpSession,
+        prompt: list[ContentBlock],
+        kwargs: dict[str, Any],
+        *,
+        started: asyncio.Event | None = None,
     ) -> PromptResponse:
         cancels_before = session.cancel_count
         try:
@@ -1369,6 +1370,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             cancels_before=cancels_before,
             is_retry_command=isinstance(command_result, RetryTurn),
             omit_user_message_id=None if echo_prompt else message_id,
+            started=started,
         )
 
     async def _run_prompt_turn(
@@ -1379,6 +1381,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         cancels_before: int,
         is_retry_command: bool,
         omit_user_message_id: str | None,
+        started: asyncio.Event | None,
     ) -> PromptResponse:
         usage_at_start = session.app_server.resources.runtime.stats.token_usage
 
@@ -1388,12 +1391,11 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             return start_turn()
 
         session.start_prompt(cancels_before)
+        if omit_user_message_id is not None:
+            session.omitted_message_ids.add(omit_user_message_id)
         try:
-            started = await self._with_turn_keepalives(
-                session,
-                self._run_turn_when_idle(
-                    session, start_turn_now, omit_user_message_id=omit_user_message_id
-                ),
+            ran = await self._with_turn_keepalives(
+                session, self._run_turn_when_idle(session, start_turn_now, started)
             )
         except asyncio.CancelledError:
             if self._client_connection_closed():
@@ -1434,7 +1436,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         finally:
             session.end_prompt()
         self._send_usage_update(session)
-        if not started:
+        if not ran:
             return PromptResponse(
                 stop_reason="cancelled",
                 usage=self._usage(
@@ -1457,8 +1459,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         self,
         session: AcpSession,
         start_turn: Callable[[], AsyncGenerator[AppServerEvent]],
-        *,
-        omit_user_message_id: str | None,
+        started: asyncio.Event | None,
     ) -> bool:
         # ACP clients cannot see turns the agent starts (loops, goals): wait them out.
         # False when session/cancel ends the wait before the turn starts.
@@ -1476,9 +1477,10 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             try:
                 async with aclosing(start_turn()) as events:
                     async for event in events:
-                        await self._forward_event(
-                            session, event, omit_user_message_id=omit_user_message_id
-                        )
+                        if started is not None:
+                            started.set()
+                            started = None
+                        await self._forward_event(session, event)
             except AppServerResponseError as exc:
                 if not _is_turn_conflict(exc):
                     raise
@@ -1914,6 +1916,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                 result = {}
             case "config/schema":
                 result = await self._config_schema()
+            case "session/steering":
+                result = await self._steer(params)
             case "session/set_title":
                 try:
                     request = SessionSetTitleRequest.model_validate(params)
@@ -1982,6 +1986,101 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             case _:
                 raise NotImplementedMethodError(method)
         return result
+
+    async def _steer(self, params: dict) -> dict:
+        try:
+            request = PromptRequest.model_validate(params)
+        except ValidationError as exc:
+            raise InvalidRequestError("Invalid ACP steering request") from exc
+        options = (request.field_meta or {}).get("steering", {})
+        if (
+            not isinstance(options, dict)
+            or options.get("idleBehavior", "promptRequired") != "promptRequired"
+        ):
+            raise InvalidRequestError("Unsupported steering idleBehavior")
+        session = self._get_session(request.session_id)
+        prompt = self._command_controller.dollar_skill_to_slash(session, request.prompt)
+        content = project_prompt(prompt)
+        if not (content.text.strip() or content.images or content.resources):
+            raise InvalidRequestError("Empty steering prompt")
+
+        turn_id = session.app_server.prompt_turn_id
+        async with session.steering_lock:
+            if session.closing:
+                raise SessionNotFoundError(session.id)
+            if turn_id is not None and await self._inject_steer(
+                session, turn_id, content
+            ):
+                return {"outcome": "injected"}
+            if "idleBehavior" in options:
+                return {"outcome": "promptRequired", "reason": "noRunningTurn"}
+            await self._start_steered_turn(session, request.prompt)
+            return {"outcome": "startedNewTurn"}
+
+    async def _inject_steer(
+        self, session: AcpSession, turn_id: str, content: ProjectedPrompt
+    ) -> bool:
+        # Builtins and skills need normal command dispatch.
+        if self._command_controller.is_command(session, content.text):
+            return False
+        if session.prompt_cancelled or session.app_server.prompt_turn_id != turn_id:
+            return False
+        message_id = str(uuid4())
+        turn_input = await self._prepare_turn_input(
+            session, content, message_id=message_id, display=None
+        )
+        if (
+            session.closing
+            or session.prompt_cancelled
+            or session.app_server.prompt_turn_id != turn_id
+        ):
+            return False
+        if not is_mistral_vscode_client(self.client_info):
+            session.omitted_message_ids.add(message_id)
+        try:
+            await session.app_server.inject_user_context(
+                turn_input.text,
+                expected_turn_id=turn_id,
+                client_message_id=message_id,
+                images=turn_input.images,
+                resources=turn_input.resources,
+                mention_stats=turn_input.mention_stats,
+            )
+        except AppServerResponseError as exc:
+            if (
+                AppServerSession.turn_already_settled(exc)
+                or exc.error.code is ProtocolErrorCode.NOT_STEERABLE
+            ):
+                session.omitted_message_ids.discard(message_id)
+                return False
+            raise
+        return True
+
+    async def _start_steered_turn(
+        self, session: AcpSession, prompt: list[ContentBlock]
+    ) -> None:
+        # Clients without the idleBehavior opt-in expect the adapter to start
+        # the turn. Acknowledge it once the server is streaming, and surface
+        # later failures on that same stream.
+        started = asyncio.Event()
+
+        async def run() -> None:
+            try:
+                response = await self._prompt(session, prompt, {}, started=started)
+                if response.stop_reason == "cancelled" and not started.is_set():
+                    raise RequestError.request_cancelled()
+            except RequestError as exc:
+                if not started.is_set():
+                    raise
+                await self._command_controller.message(session, str(exc))
+
+        task = session.spawn(run())
+        if task is None:
+            raise SessionNotFoundError(session.id)
+        task.add_done_callback(lambda _: started.set())
+        await started.wait()
+        if task.done():
+            await task
 
     async def _voice_extension(self, method: str, params: dict) -> dict:
         # Voice runs on the app server now: the session's voice resource owns

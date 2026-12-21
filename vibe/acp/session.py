@@ -38,6 +38,8 @@ class AcpSession:
         self._close_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
         self._prompt_in_flight = False
+        self.steering_lock = asyncio.Lock()
+        self.omitted_message_ids: set[str] = set()
         self._cancels = 0
         self._cancels_before_prompt = 0
         self._session_changed = asyncio.Event()
@@ -56,6 +58,7 @@ class AcpSession:
 
     def end_prompt(self) -> None:
         self._prompt_in_flight = False
+        self.omitted_message_ids.clear()
 
     def unsolicited_event_arrived(self) -> None:
         self._session_changed.set()

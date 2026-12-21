@@ -16,11 +16,11 @@ import respx
 from tests.constants import CHAT_COMPLETIONS_PATH, MISTRAL_BASE_URL
 from tests.stubs.mistral_responses import mistral_sse_payload
 from vibe.acp.agent import VibeAcpAgent
-from vibe.acp.exceptions import TURN_ALREADY_RUNNING
+from vibe.acp.exceptions import INVALID_PARAMS, TURN_ALREADY_RUNNING
 from vibe.acp.session import AcpSession
 from vibe.app_server.events import AppServerEvent
 from vibe.app_server.local import LocalHarnessHost, LocalHarnessOptions
-from vibe.app_server.models import PublicTurnStatus
+from vibe.app_server.models import PublicMessageEntry, PublicTurnStatus
 from vibe.app_server.protocol import (
     AppServerResponseError,
     LoopsRunParams,
@@ -409,6 +409,143 @@ def _turn_conflict() -> AppServerResponseError:
             data={"harnessCode": "turn_conflict"},
         )
     )
+
+
+async def _steer(peer: _Peer, session_id: str, text: str) -> Any:
+    return await peer.call(
+        "_session/steering",
+        {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": text}],
+            "_meta": {"steering": {"idleBehavior": "promptRequired"}},
+        },
+    )
+
+
+async def _running_prompt(
+    peer: _Peer, sessions: _Sessions, model: _HeldModel, session_id: str
+) -> asyncio.Future[Any]:
+    prompt = await peer.prompt(session_id)
+    async with asyncio.timeout(5):
+        await model.called.wait()
+        # The model can start before the turn/start response reaches ACP.
+        while sessions.current.prompt_turn_id is None:
+            await asyncio.sleep(0)
+    return prompt
+
+
+@pytest.mark.asyncio
+async def test_steering_reaches_the_running_prompt_once_without_echoing(
+    peer: _Peer, sessions: _Sessions, model: _HeldModel, tmp_path: Path
+) -> None:
+    init = await peer.call("initialize", {"protocolVersion": 1})
+    assert init["result"]["_meta"]["steering"]["supported"] is True
+    session_id = await _new_session(peer, tmp_path)
+    prompt = await _running_prompt(peer, sessions, model, session_id)
+
+    command = await _steer(peer, session_id, "/compact")
+    assert command["result"]["outcome"] == "promptRequired"
+    response = await _steer(peer, session_id, "change direction")
+    assert response["result"] == {"outcome": "injected"}
+    follow_up = await _steer(peer, session_id, "/tmp is the new location")
+    assert follow_up["result"] == {"outcome": "injected"}
+    assert not prompt.done()
+    model.release.set()
+    assert (await prompt)["result"]["stopReason"] == "end_turn"
+
+    assert len(sessions.current.state.turns or []) == 1
+    assert [
+        entry.text
+        for entry in sessions.current.history
+        if isinstance(entry, PublicMessageEntry) and entry.role == "user"
+    ] == ["hello", "change direction", "/tmp is the new location"]
+    assert not any(u["sessionUpdate"] == "user_message_chunk" for u in peer.updates)
+
+
+@pytest.mark.asyncio
+async def test_steering_that_loses_the_race_with_completion_leaves_input_with_client(
+    peer: _Peer,
+    sessions: _Sessions,
+    model: _HeldModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_id = await _new_session(peer, tmp_path)
+    prompt = await _running_prompt(peer, sessions, model, session_id)
+    client = await sessions.current._ensure_attached()
+    request = client.request
+
+    async def finish_first(method: str, *args: Any, **kwargs: Any) -> Any:
+        if method == "turn/steer":
+            model.release.set()
+            await prompt
+        return await request(method, *args, **kwargs)
+
+    monkeypatch.setattr(client, "request", finish_first)
+    response = await _steer(peer, session_id, "too late")
+    assert prompt.done()
+    assert response["result"] == {
+        "outcome": "promptRequired",
+        "reason": "noRunningTurn",
+    }
+    assert [
+        entry.text
+        for entry in sessions.current.history
+        if isinstance(entry, PublicMessageEntry) and entry.role == "user"
+    ] == ["hello"]
+
+
+@pytest.mark.asyncio
+async def test_invalid_steering_does_not_consume_input(
+    peer: _Peer, sessions: _Sessions, tmp_path: Path
+) -> None:
+    session_id = await _new_session(peer, tmp_path)
+    invalid = await peer.call(
+        "_session/steering",
+        {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "hello"}],
+            "_meta": {"steering": {"idleBehavior": "unknown"}},
+        },
+    )
+    assert invalid["error"]["code"] == INVALID_PARAMS
+    empty = await _steer(peer, session_id, " ")
+    assert empty["error"]["code"] == INVALID_PARAMS
+    assert not sessions.current.state.turns
+
+
+@pytest.mark.asyncio
+async def test_steering_does_not_start_a_turn_or_target_a_background_loop(
+    peer: _Peer, sessions: _Sessions, model: _HeldModel, tmp_path: Path
+) -> None:
+    session_id = await _new_session(peer, tmp_path)
+    idle = await _steer(peer, session_id, "follow up")
+    assert idle["result"] == {"outcome": "promptRequired", "reason": "noRunningTurn"}
+    assert not sessions.current.state.turns
+
+    await _start_loop_turn(sessions, model)
+    loop = await _steer(peer, session_id, "follow up")
+    assert loop["result"]["outcome"] == "promptRequired"
+
+
+@pytest.mark.asyncio
+async def test_idle_steering_without_client_fallback_starts_a_steerable_turn(
+    peer: _Peer, sessions: _Sessions, model: _HeldModel, tmp_path: Path
+) -> None:
+    session_id = await _new_session(peer, tmp_path)
+    response = await peer.call(
+        "_session/steering",
+        {"sessionId": session_id, "prompt": [{"type": "text", "text": "hello"}]},
+    )
+    assert response["result"] == {"outcome": "startedNewTurn"}
+    assert sessions.current.prompt_turn_id is not None
+    correction = await _steer(peer, session_id, "please continue")
+    assert correction["result"] == {"outcome": "injected"}
+    model.release.set()
+    async with asyncio.timeout(5):
+        while sessions.current.turn_active:
+            await asyncio.sleep(0)
+    assert len(sessions.current.state.turns or []) == 1
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Set
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, assert_never, cast
@@ -184,11 +185,13 @@ def _hook_updates(entry_id: str, detail: HookNoticeDetail) -> list[SessionUpdate
 
 
 def session_updates_for_event(
-    event: AppServerEvent, *, omit_user_message_id: str | None = None
+    event: AppServerEvent, *, omit_user_message_ids: Set[str] = frozenset()
 ) -> list[SessionUpdate]:
     match event:
         case HistoryEntryAdded(entry=entry) | HistoryEntryUpdated(entry=entry) if (
-            _is_user_message(entry, omit_user_message_id)
+            isinstance(entry, PublicMessageEntry)
+            and entry.role == "user"
+            and entry.id in omit_user_message_ids
         ):
             return []
         case HistoryEntryAdded(entry=entry):
@@ -205,15 +208,6 @@ def session_updates_for_event(
             return [_session_info_update(display_title, session.updated_at)]
         case _:
             return []
-
-
-def _is_user_message(entry: PublicHistoryEntry, message_id: str | None) -> bool:
-    return (
-        message_id is not None
-        and isinstance(entry, PublicMessageEntry)
-        and entry.role == "user"
-        and entry.id == message_id
-    )
 
 
 def _added_entry_updates(entry: PublicHistoryEntry) -> list[SessionUpdate]:
