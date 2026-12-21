@@ -21,6 +21,24 @@ Mistral Vibe is an open-source coding agent for your terminal. Describe what you
 
 **Read the [documentation](https://docs.mistral.ai/vibe/code/overview) to learn more.**
 
+## This fork: ACP steering for Birdsong
+
+This fork's `acp-steering` branch exposes the ACP `_session/steering` extension in `vibe-acp`, so an ACP client such as Birdsong can correct the agent while a turn is running instead of cancelling and resending. It is for local use; upstream Mistral Vibe does not accept community pull requests.
+
+To use it, you need Python 3.12 or later and [uv](https://docs.astral.sh/uv/), plus a Mistral account or API key:
+
+```bash
+git clone -b acp-steering https://github.com/khooeee/mistral-vibe.git
+cd mistral-vibe
+VIBE_SKIP_RUST_TUI=1 uv sync --frozen
+mkdir -p ~/.local/bin
+ln -s "$PWD/.venv/bin/vibe-acp" ~/.local/bin/vibe-acp
+```
+
+Birdsong checks `~/.local/bin/vibe-acp` before a Homebrew install, so start a new Birdsong session and it will use this build. If Vibe is not signed in on this computer yet, run `vibe-acp --setup` once first. Keep the clone in place, because the link points into it.
+
+To update, run `git pull` in the clone. To go back to a regular install, run `rm ~/.local/bin/vibe-acp`.
+
 ## Get started
 
 Install Vibe on macOS or Linux:
